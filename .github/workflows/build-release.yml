@@ -1,0 +1,163 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+env:
+  # Pinned to the version this delegate has actually been built/tested
+  # against (confirmed working locally on macOS). Bump deliberately.
+  USD_VERSION: v25.11
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            os: macos-14
+          - platform: linux-x86_64
+            os: ubuntu-24.04
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout hdMirage
+        uses: actions/checkout@v4
+        with:
+          path: hdMirage
+
+      - name: Checkout Mirage
+        uses: actions/checkout@v4
+        with:
+          repository: mateuszwojt/Mirage
+          path: mirage
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # libx11-dev/libxrandr-dev: Vulkan-Headers' vulkan.h pulls in
+          # VK_USE_PLATFORM_XLIB_KHR on Linux (needed to build Mirage).
+          # mesa-vulkan-drivers: software (lavapipe) Vulkan ICD, matching
+          # Mirage's own CI so Mirage builds/links the same way here.
+          # libgl1-mesa-dev/libglu1-mesa-dev + the libx*-dev set: OpenGL/GLX
+          # headers needed to build USD's imaging (Storm/hdSt) component.
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build libvulkan-dev libx11-dev libxrandr-dev mesa-vulkan-drivers \
+            libgl1-mesa-dev libglu1-mesa-dev libxt-dev libxcursor-dev libxinerama-dev libxi-dev
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install ninja vulkan-headers vulkan-loader molten-vk
+
+      - name: Cache OpenUSD install
+        id: cache-usd
+        uses: actions/cache@v4
+        with:
+          path: usd-install
+          key: usd-${{ matrix.platform }}-${{ env.USD_VERSION }}
+
+      - name: Checkout OpenUSD
+        if: steps.cache-usd.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: PixarAnimationStudios/OpenUSD
+          ref: ${{ env.USD_VERSION }}
+          path: OpenUSD
+
+      # hdMirage only needs the C++ libraries (ar, hd, hdx, usd, ...), so
+      # Python bindings, usdview, tools, tests, docs and MaterialX are all
+      # dropped to cut third-party dependency surface and build time - none
+      # of them are linked by hdMirage/CMakeLists.txt.
+      - name: Build & install OpenUSD
+        if: steps.cache-usd.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          python3 OpenUSD/build_scripts/build_usd.py "$GITHUB_WORKSPACE/usd-install" \
+            --generator Ninja \
+            --build-variant release \
+            --no-python --no-tests --no-examples --no-tutorials \
+            --no-tools --no-usdview --no-docs --no-materialx
+
+      # Speeds up rebuilds: the Slang distribution download, slang-rhi
+      # checkout, and Dawn/Vulkan-Headers fetches are all pinned by version in
+      # mirage/kernels/CMakeLists.txt, so a hash of that file is a valid cache
+      # key - it only changes when a pin changes. Mirrors Mirage's own
+      # build-release.yml caching.
+      - name: Cache Mirage FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: mirage/build/_deps
+          key: fetchcontent-${{ matrix.platform }}-${{ hashFiles('mirage/mirage/kernels/CMakeLists.txt') }}
+
+      - name: Configure Mirage
+        run: cmake -S mirage -B mirage/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Mirage
+        run: cmake --build mirage/build --parallel
+
+      - name: Install Mirage
+        run: cmake --install mirage/build --prefix "$GITHUB_WORKSPACE/mirage-install"
+
+      - name: Configure hdMirage
+        run: |
+          cmake -S hdMirage -B hdMirage/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -Dpxr_DIR="$GITHUB_WORKSPACE/usd-install" \
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/mirage-install"
+
+      - name: Build hdMirage
+        run: cmake --build hdMirage/build --parallel
+
+      - name: Install hdMirage
+        run: cmake --install hdMirage/build --prefix "$GITHUB_WORKSPACE/hdmirage-install"
+
+      # hdMirage is not relocatable on its own (see README: the Slang runtime
+      # dylibs and .slang shader sources are resolved relative to wherever
+      # Mirage was installed, not bundled into hdMirage.dylib/.so). So the
+      # release archive ships the Mirage install tree alongside hdMirage's,
+      # and consumers point PXR_PLUGINPATH_NAME/DYLD_LIBRARY_PATH (or
+      # LD_LIBRARY_PATH on Linux) at the two extracted directories, same as
+      # the README's local usdview instructions.
+      - name: Package
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="$GITHUB_REF_NAME"
+          else
+            version="$(git -C hdMirage rev-parse --short HEAD)"
+          fi
+          staging="hdmirage-${version}-${{ matrix.platform }}"
+          mkdir -p "$staging"
+          cp -R hdmirage-install "$staging/hdMirage"
+          cp -R mirage-install "$staging/mirage"
+          archive="${staging}.tar.gz"
+          tar -czf "$archive" "$staging"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hdmirage-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
