@@ -10,6 +10,11 @@ if(NOT pxr_FOUND)
 		"Required: USD installation.")
 endif()
 
+# MirageTargets.cmake references OpenMP::OpenMP_CXX in Mirage::Mirage's link
+# interface on platforms where Mirage links OpenMP (e.g. Linux); that target
+# only exists if something calls find_package(OpenMP) first.
+find_package(OpenMP)
+
 find_package(Mirage CONFIG REQUIRED)
 
 set(LIB_TARGET ${HYDRAMIRAGE_TARGET_PREFIX}hdMirage)
