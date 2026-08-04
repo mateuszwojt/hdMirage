@@ -105,10 +105,14 @@ jobs:
 
       - name: Configure hdMirage
         run: |
+          # pxr_DIR only locates pxrConfig.cmake itself; pxrConfig.cmake
+          # then does find_dependency(OpenSubdiv) internally, which needs
+          # usd-install on CMAKE_PREFIX_PATH too (that's where build_usd.py
+          # installed OpenSubdiv alongside USD) - pxr_DIR alone isn't enough.
           cmake -S hdMirage -B hdMirage/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -Dpxr_DIR="$GITHUB_WORKSPACE/usd-install" \
-            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/mirage-install"
+            -DCMAKE_PREFIX_PATH="$GITHUB_WORKSPACE/mirage-install;$GITHUB_WORKSPACE/usd-install"
 
       - name: Build hdMirage
         run: cmake --build hdMirage/build --parallel
