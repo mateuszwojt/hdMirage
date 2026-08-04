@@ -1,0 +1,429 @@
+#include "debugCodes.h"
+#include "renderBuffer.h"
+#include "renderer.h"
+#include "renderParam.h"
+
+#include <pxr/base/gf/vec2f.h>
+#include "mirage/utils/Util.h"
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+HdMirageRenderer::HdMirageRenderer()
+    : _width(512), _height(512), _pixelsWidth(0), _pixelsHeight(0),
+      _scene(nullptr), _camera(nullptr), _renderer(nullptr),
+      _pixels(nullptr), _resolvedPixels(nullptr)
+{
+}
+
+HdMirageRenderer::~HdMirageRenderer()
+{
+    delete _renderer;
+    delete[] _pixels;
+    delete[] _resolvedPixels;
+    delete[] _aovDepth;
+    delete[] _aovNormal;
+    delete[] _aovPrimId;
+}
+
+void HdMirageRenderer::SetScene(std::shared_ptr<Mirage::Scene> scene)
+{
+    _scene = scene;
+}
+
+void HdMirageRenderer::SetCamera(std::shared_ptr<Mirage::Camera> camera)
+{
+    _camera = camera;
+}
+
+void HdMirageRenderer::SetBackend(Mirage::RenderType backend)
+{
+    _requestedBackend = backend;
+}
+
+void HdMirageRenderer::SetMaxSamples(int maxSamples)
+{
+    _maxSamples = maxSamples;
+}
+
+void HdMirageRenderer::SetMaxDepth(int maxDepth)
+{
+    _maxDepthSetting = maxDepth;
+}
+
+void HdMirageRenderer::SetExposure(float exposure)
+{
+    _exposure = exposure;
+}
+
+void HdMirageRenderer::SetClamp(float clamp)
+{
+    _clamp = clamp;
+}
+
+void HdMirageRenderer::SetLimit(float limit)
+{
+    _limit = limit;
+}
+
+void HdMirageRenderer::SetEnableDOF(bool enableDOF)
+{
+    _enableDOF = enableDOF;
+}
+
+void HdMirageRenderer::SetFilter(Mirage::FilterType type, float width, float falloff)
+{
+    _filterType = type;
+    _filterWidth = width;
+    _filterFalloff = falloff;
+}
+
+Mirage::Renderer *HdMirageRenderer::_CreateBackend(Mirage::RenderType requested)
+{
+    if (requested == Mirage::eGpu)
+    {
+        Mirage::Renderer *vk = Mirage::CreateVulkanRenderer(_scene.get());
+        auto *vkTyped = static_cast<Mirage::VulkanRenderer *>(vk);
+        if (vkTyped->IsAvailable())
+        {
+            return vk;
+        }
+
+        TF_WARN(
+            "hdMirage: the Vulkan backend is unavailable (device creation "
+            "failed, or the Slang runtime/shader modules could not be "
+            "resolved). This normally means the Mirage install prefix this "
+            "plugin was built against is missing or was moved - see "
+            "hdMirage's README for the install-prefix requirements. Falling "
+            "back to the CPU backend.");
+        delete vk;
+    }
+    return Mirage::CreateCpuRenderer(_scene.get());
+}
+
+void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRenderParam *renderParam, const AovRequest &aovs)
+{
+    if (!renderBuffer)
+    {
+        TF_WARN("hdMirage: no render buffer provided for rendering");
+        return;
+    }
+
+    _width = renderBuffer->GetWidth();
+    _height = renderBuffer->GetHeight();
+    if (_width == 0 || _height == 0)
+    {
+        return;
+    }
+
+    if (!_scene)
+    {
+        TF_WARN("hdMirage: no scene set for rendering");
+        return;
+    }
+
+    // Mirage::VulkanRenderer uploads scene geometry exactly once per
+    // instance and never re-uploads (Mirage::Scene has no dirty-tracking
+    // mechanism of its own) - the only way to get new/changed geometry onto
+    // the GPU is to construct a new VulkanRenderer. Recreate the active
+    // backend whenever the scene has structurally changed, the requested
+    // backend differs from the active one, or the output dimensions changed.
+    // This also resets progressive accumulation, which is the correct
+    // behavior in all three cases.
+    uint64_t currentSceneVersion = renderParam->GetSceneVersion();
+    bool sceneChanged = (currentSceneVersion != _uploadedSceneVersion);
+    bool backendChanged = (_activeBackend != _requestedBackend);
+    bool dimensionsChanged = (_pixelsWidth != _width || _pixelsHeight != _height);
+    bool needsRecreate = !_renderer || sceneChanged || backendChanged || dimensionsChanged;
+
+    if (needsRecreate)
+    {
+        delete _renderer;
+        _renderer = nullptr;
+
+        // Only a structural scene change (or the very first frame) needs a
+        // full Scene::Build()/mesh-BVH rebuild - not a pure backend or
+        // dimension change on an otherwise-unchanged scene.
+        if (sceneChanged && !_scene->primitives.empty())
+        {
+            _scene->Build();
+
+            for (auto &mesh : _scene->meshes)
+            {
+                if (!mesh->vertices.empty() && !mesh->indices.empty())
+                {
+                    mesh->rebuildBVH();
+                }
+            }
+
+            // Refresh each mesh primitive's geometry view now that BVHs have
+            // been (re)built - GeometryFromMesh's raw pointers must point at
+            // the current, post-rebuild mesh state.
+            for (auto &primitive : _scene->primitives)
+            {
+                if (primitive.type != Mirage::eMesh)
+                {
+                    continue;
+                }
+                for (auto &mesh : _scene->meshes)
+                {
+                    if (!mesh->vertices.empty() && primitive.mesh.positions == mesh->vertices.data())
+                    {
+                        primitive.mesh = Mirage::GeometryFromMesh(mesh.get());
+                        break;
+                    }
+                }
+            }
+        }
+
+        _activeBackend = _requestedBackend;
+        _renderer = _CreateBackend(_activeBackend);
+        _renderer->Init(_width, _height);
+        _uploadedSceneVersion = currentSceneVersion;
+        _accumulatedSamples = 0;
+        _aovsWrittenThisWindow = false;
+    }
+
+    if (dimensionsChanged)
+    {
+        delete[] _pixels;
+        delete[] _resolvedPixels;
+        delete[] _aovDepth;
+        delete[] _aovNormal;
+        delete[] _aovPrimId;
+        _pixels = new Mirage::Color[_width * _height];
+        _resolvedPixels = new Mirage::Color[_width * _height];
+        _aovDepth = new Mirage::Color[_width * _height];
+        _aovNormal = new Mirage::Color[_width * _height];
+        _aovPrimId = new Mirage::Color[_width * _height];
+        _pixelsWidth = _width;
+        _pixelsHeight = _height;
+    }
+
+    if (!_camera)
+    {
+        // Fallback so Render() never dereferences a null camera before
+        // Hydra has synced one.
+        _camera = std::make_shared<Mirage::Camera>();
+        _camera->position = Mirage::Vec3(0.0f, 0.0f, 5.0f);
+        _camera->rotation = Mirage::Quat();
+        _camera->fov = 60.0f * (M_PI / 180.0f);
+    }
+    if (!_enableDOF)
+    {
+        // Only force-zero DOF when it's disabled - when enabled, leave
+        // whatever camera.cpp's HdMirageCameraData already computed from the
+        // USD camera's fStop/focusDistance.
+        _camera->aperture = 0.0f;
+        _camera->focalPoint = 10.0f;
+    }
+    _camera->shutterStart = 0.0f;
+    _camera->shutterEnd = 1.0f;
+
+    // Progressive accumulation (both the CPU backend's additive _pixels sum
+    // and the GPU backend's persistent accumulation buffer) blends samples
+    // across Render() calls under the assumption that every sample was
+    // traced from the same camera. If the camera moved since the last call,
+    // blending in old samples mixes pixels traced from different eye
+    // positions, which reads as ghosting/blur that never clears - see the
+    // usdview repro of this bug. Detect that and start a fresh accumulation
+    // window, mirroring what needsRecreate already does for scene/backend/
+    // dimension changes.
+    bool cameraChanged = !_havePrevCamera ||
+        _prevCameraPosition.x != _camera->position.x ||
+        _prevCameraPosition.y != _camera->position.y ||
+        _prevCameraPosition.z != _camera->position.z ||
+        _prevCameraRotation.x != _camera->rotation.x ||
+        _prevCameraRotation.y != _camera->rotation.y ||
+        _prevCameraRotation.z != _camera->rotation.z ||
+        _prevCameraRotation.w != _camera->rotation.w ||
+        _prevCameraFov != _camera->fov ||
+        _prevCameraAperture != _camera->aperture ||
+        _prevCameraFocalPoint != _camera->focalPoint;
+
+    if (cameraChanged)
+    {
+        _prevCameraPosition = _camera->position;
+        _prevCameraRotation = _camera->rotation;
+        _prevCameraFov = _camera->fov;
+        _prevCameraAperture = _camera->aperture;
+        _prevCameraFocalPoint = _camera->focalPoint;
+        _havePrevCamera = true;
+
+        if (!needsRecreate)
+        {
+            // needsRecreate already built a brand-new backend (and zeroed
+            // _accumulatedSamples) below - only reset here for the common
+            // case of an otherwise-unchanged renderer whose camera moved.
+            _accumulatedSamples = 0;
+            _aovsWrittenThisWindow = false;
+            _renderer->ResetAccumulation();
+        }
+    }
+
+    if (_accumulatedSamples == 0 && _activeBackend != Mirage::eGpu)
+    {
+        // CPU backend accumulates additively (output[i] += ...) into _pixels
+        // across calls - zero it at the start of a fresh accumulation
+        // window. The GPU backend resolves its own persistent accumulation
+        // buffer into _pixels wholesale on every call, so it needs no reset.
+        for (unsigned int i = 0; i < _width * _height; ++i)
+        {
+            _pixels[i] = Mirage::Color(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    }
+
+    Mirage::Options renderOptions{};
+    renderOptions.width = _width;
+    renderOptions.height = _height;
+    renderOptions.maxDepth = _maxDepthSetting;
+    renderOptions.filter = Mirage::Filter(_filterType, _filterWidth, _filterFalloff);
+    renderOptions.mode = Mirage::ePathTrace;
+    renderOptions.enableDOF = _enableDOF;
+    renderOptions.exposure = _exposure;
+    renderOptions.limit = _limit;
+    // The one Options field the renderer actually consults today (firefly
+    // clamp on each path-traced sample, see Renderer.cpp's AddSample) -
+    // leaving this at its value-initialized 0 clamps every sample to zero
+    // length, silently producing an all-black CPU render.
+    renderOptions.clamp = _clamp;
+
+    // depth/normal/primId are single-valued per-pixel snapshots, not noisy
+    // Monte Carlo estimates like color - only request (and, on the GPU
+    // backend, only pay the readback cost for) them on the first call of a
+    // fresh accumulation window, not on every progressive-refinement call.
+    bool aovsBound = (aovs.depth || aovs.normal || aovs.primId);
+    if (aovsBound && !_aovsWrittenThisWindow)
+    {
+        renderOptions.aovMask = Mirage::kAovDepth | Mirage::kAovNormal | Mirage::kAovPrimId;
+    }
+
+    Mirage::AovBuffers aovBuffers;
+    aovBuffers.depth = _aovDepth;
+    aovBuffers.normal = _aovNormal;
+    aovBuffers.primId = _aovPrimId;
+
+    _renderer->Render(*_camera, renderOptions, _pixels, &aovBuffers);
+    ++_accumulatedSamples;
+
+    Mirage::Color *resolved = _pixels;
+    if (_activeBackend != Mirage::eGpu)
+    {
+        // Resolve the CPU backend's raw running sum into a separate scratch
+        // buffer for the AOV write, leaving _pixels itself as the
+        // accumulator for the next call.
+        for (unsigned int i = 0; i < _width * _height; ++i)
+        {
+            float weight = _pixels[i].w > 0.0f ? _pixels[i].w : 1.0f;
+            _resolvedPixels[i].x = _pixels[i].x / weight;
+            _resolvedPixels[i].y = _pixels[i].y / weight;
+            _resolvedPixels[i].z = _pixels[i].z / weight;
+            _resolvedPixels[i].w = _pixels[i].w;
+        }
+        resolved = _resolvedPixels;
+    }
+    // Else: the GPU backend already resolved a full running average into
+    // _pixels this call - use it directly.
+
+    uint8_t *bufferData = static_cast<uint8_t *>(renderBuffer->Map());
+    if (!bufferData)
+    {
+        TF_WARN("hdMirage: failed to map render buffer for writing");
+        return;
+    }
+
+    // Mirage::CameraSampler's raster space has row 0 at the top of the image
+    // (screen Y = +1 there - see rasterToScreen in mirage/utils/Util.h), but
+    // Hd render buffers follow the same bottom-to-top row convention as the
+    // camera's NDC space (row 0 = bottom - compare hdEmbree's renderer.cpp,
+    // where increasing y maps to increasing NDC Y). Copying rows straight
+    // across writes Mirage's top row into the buffer's bottom row and vice
+    // versa, flipping the image vertically. Flip the destination row here so
+    // the buffer ends up in Hydra's expected orientation.
+    for (unsigned int y = 0; y < _height; ++y)
+    {
+        unsigned int dstRow = _height - 1 - y;
+        for (unsigned int x = 0; x < _width; ++x)
+        {
+            unsigned int srcIndex = y * _width + x;
+            unsigned int dstIndex = dstRow * _width + x;
+            Mirage::Color &pixel = resolved[srcIndex];
+            float *dst = reinterpret_cast<float *>(bufferData) + (dstIndex * 4);
+            dst[0] = pixel.x;
+            dst[1] = pixel.y;
+            dst[2] = pixel.z;
+            dst[3] = 1.0f;
+        }
+    }
+
+    renderBuffer->Unmap();
+
+    // AOV buffers were actually (re)computed this call iff we requested them
+    // above (renderOptions.aovMask != 0) - write them into their respective
+    // Hd render buffers now, format-aware (unlike color's fixed Float32Vec4
+    // layout) and with the same row-flip as color, since Mirage's raster
+    // space and Hydra's render buffers disagree on row order.
+    if (renderOptions.aovMask != 0)
+    {
+        if (aovs.depth)
+        {
+            if (float *depthData = static_cast<float *>(aovs.depth->Map()))
+            {
+                for (unsigned int y = 0; y < _height; ++y)
+                {
+                    unsigned int dstRow = _height - 1 - y;
+                    for (unsigned int x = 0; x < _width; ++x)
+                    {
+                        depthData[dstRow * _width + x] = _aovDepth[y * _width + x].x;
+                    }
+                }
+                aovs.depth->Unmap();
+            }
+        }
+        if (aovs.normal)
+        {
+            if (float *normalData = static_cast<float *>(aovs.normal->Map()))
+            {
+                for (unsigned int y = 0; y < _height; ++y)
+                {
+                    unsigned int dstRow = _height - 1 - y;
+                    for (unsigned int x = 0; x < _width; ++x)
+                    {
+                        Mirage::Color &n = _aovNormal[y * _width + x];
+                        float *dst = normalData + (dstRow * _width + x) * 3;
+                        dst[0] = n.x;
+                        dst[1] = n.y;
+                        dst[2] = n.z;
+                    }
+                }
+                aovs.normal->Unmap();
+            }
+        }
+        if (aovs.primId)
+        {
+            if (int32_t *primIdData = static_cast<int32_t *>(aovs.primId->Map()))
+            {
+                for (unsigned int y = 0; y < _height; ++y)
+                {
+                    unsigned int dstRow = _height - 1 - y;
+                    for (unsigned int x = 0; x < _width; ++x)
+                    {
+                        // Exact round-trip through float32 - ids are small
+                        // integers, well within float32's 24-bit exact range.
+                        primIdData[dstRow * _width + x] = (int32_t)_aovPrimId[y * _width + x].x;
+                    }
+                }
+                aovs.primId->Unmap();
+            }
+        }
+        _aovsWrittenThisWindow = true;
+    }
+
+    bool converged = (_accumulatedSamples >= _maxSamples);
+    renderBuffer->SetConverged(converged);
+    renderParam->SetConverged(converged);
+
+    TF_DEBUG(HD_MIRAGE_RENDER).Msg("Render() dispatched: sample %d/%d, converged=%d\n",
+            _accumulatedSamples, _maxSamples, converged ? 1 : 0);
+}
+
+PXR_NAMESPACE_CLOSE_SCOPE
