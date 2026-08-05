@@ -143,7 +143,17 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
         // Only a structural scene change (or the very first frame) needs a
         // full Scene::Build()/mesh-BVH rebuild - not a pure backend or
         // dimension change on an otherwise-unchanged scene.
-        if (sceneChanged && !_scene->primitives.empty())
+        //
+        // A scene made up entirely of UsdGeomPointInstancer content (no
+        // un-instanced geometry of its own) has nothing in `primitives` yet
+        // at this point - every instance lives in `instancers` until
+        // Scene::Build()'s ExpandInstancers() flattens it. Gating on
+        // `primitives` alone skipped Build() (and therefore the expansion)
+        // for exactly that scene shape, so nothing but each prototype's own
+        // stray local-space copy (mesh.cpp's isPrototype guard - see its
+        // Sync()) ever rendered. `instancers` must be checked too so a
+        // pending PointInstancer sync isn't silently dropped forever.
+        if (sceneChanged && (!_scene->primitives.empty() || !_scene->instancers.empty()))
         {
             _scene->Build();
 

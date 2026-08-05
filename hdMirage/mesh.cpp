@@ -133,6 +133,20 @@ void HdMirageMesh::Sync(
         _UpdateVisibility(sceneDelegate, dirtyBits);
     }
 
+    // HdRprim::GetInstancerId() only ever returns what was last cached into
+    // the private _instancerId member by this helper - it is never
+    // refreshed on its own. Skipping this call left GetInstancerId() stuck
+    // at its default-constructed empty path for every Rprim's entire
+    // lifetime, so every UsdGeomPointInstancer prototype mesh looked like
+    // ordinary (non-instanced) geometry below: isPrototype was always
+    // false, each prototype got added to scene.primitives and drawn once at
+    // its own local transform instead of being skipped in favor of
+    // per-instance copies, and the instancing block further down (guarded
+    // on GetInstancerId() being non-empty) never ran at all - the same
+    // "call this before trusting GetInstancerId()" requirement documented
+    // on HdEmbreeMesh::Sync() (see instancer.cpp's other references to it).
+    _UpdateInstancer(sceneDelegate, dirtyBits);
+
     // Check if this is a new mesh or if we need to update an existing one
     bool isNew = (*dirtyBits & HdChangeTracker::DirtyPoints) ||
                  (*dirtyBits & HdChangeTracker::DirtyTopology);
