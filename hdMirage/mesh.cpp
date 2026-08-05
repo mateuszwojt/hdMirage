@@ -1,10 +1,12 @@
 #include "mesh.h"
 
+#include "instancer.h"
 #include "material.h"
 #include "renderDelegate.h"
 #include "renderParam.h"
 #include "renderPass.h"
 
+#include <pxr/imaging/hd/instancer.h>
 #include <pxr/imaging/hd/meshUtil.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/smoothNormals.h>
@@ -12,12 +14,51 @@
 #include <pxr/imaging/hd/types.h>
 #include <pxr/imaging/pxOsd/tokens.h>
 
+#include <pxr/base/gf/quatd.h>
+#include <pxr/base/gf/transform.h>
+#include <pxr/base/vt/types.h>
+
+#include <cmath>
 #include <sstream>
 #include <iostream>
 
 #include "mirage/utils/Util.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
+
+namespace
+{
+    // Decomposes a USD instance-placement matrix into Mirage's rigid +
+    // uniform-scale Transform representation (position + quaternion + one
+    // scalar `s` - see mirage/math/Transform.h). GfTransform's matrix
+    // constructor does the actual decomposition (translation/rotation/
+    // scale, ignoring shear/scaleOrientation, which Mirage has no
+    // representation for either). A non-uniform "instanceScales" primvar
+    // degrades to the geometric mean of its three axes - Mirage's Transform
+    // has no anisotropic-scale representation to map it onto - same "safe
+    // approximation, not a crash" convention as this file's other
+    // unsupported/malformed-data fallbacks.
+    Mirage::Transform GfMatrixToMirageTransform(const GfMatrix4d &m)
+    {
+        GfTransform xf(m);
+        GfVec3d t = xf.GetTranslation();
+        GfQuatd q = xf.GetRotation().GetQuat();
+        GfVec3d s = xf.GetScale();
+
+        float uniformScale = static_cast<float>(std::cbrt(std::abs(s[0] * s[1] * s[2])));
+
+        const GfVec3d &qi = q.GetImaginary();
+        // Mirage::Quat constructor expects (x, y, z, w) order - see
+        // cameraData.cpp's identical convention note.
+        Mirage::Quat mirageQuat(
+            static_cast<float>(qi[0]), static_cast<float>(qi[1]), static_cast<float>(qi[2]),
+            static_cast<float>(q.GetReal()));
+
+        return Mirage::Transform(
+            Mirage::Vec3(static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2])),
+            mirageQuat, uniformScale);
+    }
+}
 
 HdMirageMesh::HdMirageMesh(
     SdfPath const &id)
@@ -195,11 +236,42 @@ void HdMirageMesh::Sync(
                 renderIndex.GetSprim(HdPrimTypeTokens->material, materialId));
             if (mat)
             {
-                Mirage::Primitive &prim = scene.primitives[_primitiveIndex];
-                prim.materialIndex = mat->GetSceneMaterialIndex();
+                // Cached on this class (not just written into
+                // scene.primitives[_primitiveIndex]) so a UsdGeomPointInstancer
+                // prototype - which has no Scene::primitives entry of its own,
+                // see _PopulateRtMesh's isPrototype handling - still has a
+                // materialIndex to hand to HdMirageInstancer below.
+                _materialIndex = mat->GetSceneMaterialIndex();
+                // A prototype has no Scene::primitives entry of its own to
+                // update - _materialIndex above is all HdMirageInstancer
+                // needs from it (see the instancing block below).
+                if (GetInstancerId().IsEmpty())
+                {
+                    scene.primitives[_primitiveIndex].materialIndex = _materialIndex;
+                }
                 mirageRenderParam->MarkSceneStructurallyDirty();
             }
         }
+    }
+
+    // Instancing: if this mesh is a UsdGeomPointInstancer prototype, (re-)
+    // register a Mirage::PointInstancer covering this prototype's assigned
+    // instances - see mesh.h's _meshIndex/_materialIndex doc comments and
+    // instancer.h's class doc comment for why this lives here rather than in
+    // HdMirageInstancer itself (Hydra's instancer->prototype relationship is
+    // only discoverable from the prototype's own GetInstancerId(), not the
+    // other direction). Scene::instancers is cleared by Scene::Build() every
+    // time it runs (see PointInstancer.h/Scene.h's ExpandInstancers), so this
+    // must re-add a fresh entry on every Sync() that could have changed
+    // anything about it - geometry, material, or (via Hydra's automatic
+    // instancer-dirty propagation to prototypes) the instance transforms
+    // themselves - not just the first time.
+    if (!GetInstancerId().IsEmpty() && _addedToScene &&
+        ((*dirtyBits) & (HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyInstanceIndex |
+                          HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyTopology |
+                          HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyMaterialId)))
+    {
+        _SyncInstancer(sceneDelegate, mirageRenderParam, scene);
     }
 
     // Clean the dirty bits
@@ -227,13 +299,48 @@ void HdMirageMesh::_PopulateRtMesh(
         }
     }
 
-    // If points exist and topology is dirty, we need to update the mesh
+    // If points exist and topology is dirty, we need to update the mesh.
+    //
+    // Deforming (2-keyframe) motion blur: try a 2-sample time query first,
+    // mirroring camera.cpp's use of SampleTransform for the same purpose.
+    // Sample 0 is start-of-shutter (what _points has always held), the last
+    // sample is end-of-shutter, stashed in _pointsEnd for Mesh::verticesEnd
+    // below. A scene delegate that only ever has one time sample for this
+    // prim (the common, non-animated case) reports back a single sample here
+    // - falls back to the plain single-value Get() below, leaving _pointsEnd
+    // empty (static mesh, Mesh::HasMotion() == false), so nothing about
+    // today's behavior changes for it.
     if (pointsExists && (*dirtyBits & HdChangeTracker::DirtyPoints))
     {
-        VtValue value = sceneDelegate->Get(id, HdTokens->points);
-        if (value.IsHolding<VtVec3fArray>())
+        constexpr size_t maxSamples = 2;
+        float sampleTimes[maxSamples];
+        VtValue sampleValues[maxSamples];
+        size_t numSamples = sceneDelegate->SamplePrimvar(
+            id, HdTokens->points, maxSamples, sampleTimes, sampleValues);
+
+        if (numSamples >= 2 &&
+            sampleValues[0].IsHolding<VtVec3fArray>() &&
+            sampleValues[numSamples - 1].IsHolding<VtVec3fArray>())
         {
-            _points = value.UncheckedGet<VtVec3fArray>();
+            VtVec3fArray start = sampleValues[0].UncheckedGet<VtVec3fArray>();
+            VtVec3fArray end = sampleValues[numSamples - 1].UncheckedGet<VtVec3fArray>();
+
+            _points = start;
+            // A vertex-count mismatch between the two samples (e.g. a
+            // topology change mid-shutter) can't be interpolated - treat it
+            // as "no motion" rather than an out-of-bounds read later, same
+            // "malformed data degrades safely" convention as
+            // Mesh::HasMotion() itself.
+            _pointsEnd = (end.size() == start.size()) ? end : VtVec3fArray();
+        }
+        else
+        {
+            VtValue value = sceneDelegate->Get(id, HdTokens->points);
+            if (value.IsHolding<VtVec3fArray>())
+            {
+                _points = value.UncheckedGet<VtVec3fArray>();
+            }
+            _pointsEnd = VtVec3fArray();
         }
     }
 
@@ -372,9 +479,23 @@ void HdMirageMesh::_PopulateRtMesh(
         targetMesh->indices.clear();
         targetMesh->normals.clear();
         targetMesh->uvs.clear();
+        targetMesh->verticesEnd.clear();
 
         bool useFaceVaryingUVs = _uvsAreFaceVarying &&
                                   _triangulatedFaceVaryingUVs.size() == _triangulatedIndices.size() * 3;
+
+        // Deforming (2-keyframe) motion blur - only usable if _pointsEnd was
+        // populated (>= 2 time samples, matching vertex count - see the
+        // SamplePrimvar block above) AND still matches _points' current size
+        // (a topology edit between syncs can leave a stale _pointsEnd from a
+        // previous vertex count around). A mismatch here is treated as "no
+        // motion" rather than an out-of-bounds read below, same convention
+        // Mesh::HasMotion() itself documents.
+        bool haveMotion = _pointsEnd.size() == _points.size();
+        if (haveMotion)
+        {
+            targetMesh->verticesEnd.reserve(useFaceVaryingUVs ? _triangulatedIndices.size() * 3 : _points.size());
+        }
 
         if (useFaceVaryingUVs)
         {
@@ -404,6 +525,12 @@ void HdMirageMesh::_PopulateRtMesh(
                     const GfVec3f &point = _points[pointIndex];
                     targetMesh->vertices.push_back(Mirage::Vec3(point[0], point[1], point[2]));
 
+                    if (haveMotion)
+                    {
+                        const GfVec3f &pointEnd = _pointsEnd[pointIndex];
+                        targetMesh->verticesEnd.push_back(Mirage::Vec3(pointEnd[0], pointEnd[1], pointEnd[2]));
+                    }
+
                     if (!_computedNormals.empty())
                     {
                         const GfVec3f &n = _computedNormals[pointIndex];
@@ -425,6 +552,14 @@ void HdMirageMesh::_PopulateRtMesh(
             for (const GfVec3f &point : _points)
             {
                 targetMesh->vertices.push_back(Mirage::Vec3(point[0], point[1], point[2]));
+            }
+
+            if (haveMotion)
+            {
+                for (const GfVec3f &pointEnd : _pointsEnd)
+                {
+                    targetMesh->verticesEnd.push_back(Mirage::Vec3(pointEnd[0], pointEnd[1], pointEnd[2]));
+                }
             }
 
             // Add UVs, only if there's exactly one per vertex - a mismatched
@@ -459,25 +594,55 @@ void HdMirageMesh::_PopulateRtMesh(
             }
         }
 
+        // Tangent-space normal mapping: derives a per-vertex tangent basis
+        // from the UVs/normals/indices just populated above. Documented
+        // no-op (leaves targetMesh->tangents empty, HasTangents() == false)
+        // when there's no UV data, so it's safe to call unconditionally
+        // rather than gating on whether the bound material actually has
+        // normalTextureIndex set - mirrors how normals are always computed
+        // above regardless of whether any bound material needs them. Must
+        // run after normals are populated (ComputeTangents() requires
+        // normals.size() == vertices.size(), see Mesh.h).
+        targetMesh->ComputeTangents();
+
         // Don't build mesh BVH here - it will be built after scene BVH.
         // This avoids race conditions between mesh and scene BVH construction.
+        //
+        // A mesh that is itself a UsdGeomPointInstancer prototype
+        // (GetInstancerId() non-empty) must not also draw itself once at its
+        // own authored transform - it only needs a Scene::meshes slot (so it
+        // has a meshIndex to hand to HdMirageInstancer, see this function's
+        // caller), not its own Scene::primitives entry. See the instancing
+        // block in Sync().
+        bool isPrototype = !GetInstancerId().IsEmpty();
+
         if (_addedToScene)
         {
             // Refresh the existing primitive's geometry view in place; no new
-            // primitive/mesh is added to the scene on repeat syncs.
-            scene.primitives[_primitiveIndex].mesh = Mirage::GeometryFromMesh(targetMesh);
+            // primitive/mesh is added to the scene on repeat syncs. A
+            // prototype has no Scene::primitives entry of its own to
+            // refresh - targetMesh (== _sceneMeshPtr == scene.meshes[
+            // _meshIndex].get()) was already mutated in place above, which
+            // is all Scene::ExpandInstancers() needs on the next Build().
+            if (!isPrototype)
+            {
+                scene.primitives[_primitiveIndex].mesh = Mirage::GeometryFromMesh(targetMesh);
+            }
         }
         else
         {
-            Mirage::Primitive primitive;
-            primitive.type = Mirage::eMesh;
-            primitive.mesh = Mirage::GeometryFromMesh(targetMesh);
-            primitive.hydraId = GetPrimId();
+            if (!isPrototype)
+            {
+                Mirage::Primitive primitive;
+                primitive.type = Mirage::eMesh;
+                primitive.mesh = Mirage::GeometryFromMesh(targetMesh);
+                primitive.hydraId = GetPrimId();
 
-            scene.AddPrimitive(primitive);
-            _primitiveIndex = scene.primitives.size() - 1;
+                scene.AddPrimitive(primitive);
+                _primitiveIndex = scene.primitives.size() - 1;
+            }
 
-            scene.AddMesh(std::move(_mesh));
+            _meshIndex = scene.AddMesh(std::move(_mesh));
             _sceneMeshPtr = targetMesh;
             _addedToScene = true;
         }
@@ -492,6 +657,73 @@ void HdMirageMesh::_PopulateRtMesh(
     *dirtyBits &= ~(HdChangeTracker::DirtyPoints |
                     HdChangeTracker::DirtyTopology |
                     HdChangeTracker::DirtyNormals);
+}
+
+void HdMirageMesh::_SyncInstancer(
+    HdSceneDelegate *sceneDelegate,
+    HdMirageRenderParam *renderParam,
+    Mirage::Scene &scene)
+{
+    SdfPath const &instancerId = GetInstancerId();
+
+    HdRenderIndex &renderIndex = sceneDelegate->GetRenderIndex();
+
+    // Ensure the instancer's own Sync() has already run this pass before
+    // reading its cached instance-transform primvars below - Hydra does not
+    // guarantee an instancer syncs before its prototypes in the same pass,
+    // this is the same helper HdEmbreeMesh::Sync() uses for the identical
+    // reason (see pxr/imaging/plugin/hdEmbree/mesh.cpp).
+    HdInstancer::_SyncInstancerAndParents(renderIndex, instancerId);
+
+    auto *instancer = static_cast<HdMirageInstancer *>(renderIndex.GetInstancer(instancerId));
+    if (!instancer)
+        return;
+
+    SdfPath const &id = GetId();
+    VtMatrix4dArray transforms = instancer->ComputeInstanceTransforms(id);
+
+    // No instances currently assigned to this prototype (e.g. every
+    // instance was filtered out via UsdGeomPointInstancer's invisibleIds) -
+    // nothing to add; an empty Mirage::PointInstancer would just be a
+    // no-op downstream in ExpandInstancers() anyway, so skip it outright.
+    if (transforms.empty())
+        return;
+
+    bool haveMotion = instancer->HasMotion();
+    VtMatrix4dArray transformsEnd;
+    if (haveMotion)
+    {
+        transformsEnd = instancer->ComputeInstanceTransforms(id, /*atShutterEnd=*/true);
+        // A mismatched instance count between the start/end snapshots (e.g.
+        // the instance count itself is animated) can't be paired up
+        // per-instance - treat it as "no motion" rather than reading past
+        // the shorter array, same convention as Mesh::HasMotion().
+        haveMotion = (transformsEnd.size() == transforms.size());
+    }
+
+    Mirage::PointInstancer pointInstancer;
+    pointInstancer.type = Mirage::eMesh;
+    pointInstancer.meshIndex = _meshIndex;
+    pointInstancer.materialIndex = _materialIndex;
+    pointInstancer.hydraId = GetPrimId();
+
+    pointInstancer.instanceStart.reserve(transforms.size());
+    for (const GfMatrix4d &m : transforms)
+    {
+        pointInstancer.instanceStart.push_back(GfMatrixToMirageTransform(m));
+    }
+
+    if (haveMotion)
+    {
+        pointInstancer.instanceEnd.reserve(transformsEnd.size());
+        for (const GfMatrix4d &m : transformsEnd)
+        {
+            pointInstancer.instanceEnd.push_back(GfMatrixToMirageTransform(m));
+        }
+    }
+
+    scene.AddInstancer(pointInstancer);
+    renderParam->MarkSceneStructurallyDirty();
 }
 
 PXR_NAMESPACE_CLOSE_SCOPE

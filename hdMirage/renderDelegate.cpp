@@ -1,5 +1,6 @@
 #include "mesh.h"
 #include "camera.h"
+#include "instancer.h"
 #include "material.h"
 #include "renderBuffer.h"
 #include "renderDelegate.h"
@@ -227,13 +228,12 @@ HdInstancer *
 HdMirageRenderDelegate::CreateInstancer(HdSceneDelegate *delegate,
                                         const SdfPath &id)
 {
-    TF_CODING_ERROR("Creating Instancer not supported id=%s", id.GetText());
-    return nullptr;
+    return new HdMirageInstancer(delegate, id);
 }
 
 void HdMirageRenderDelegate::DestroyInstancer(HdInstancer *instancer)
 {
-    TF_CODING_ERROR("Destroy instancer not supported");
+    delete instancer;
 }
 
 HdAovDescriptor

@@ -11,6 +11,7 @@
 PXR_NAMESPACE_OPEN_SCOPE
 
 class HdMirageRenderParam;
+class HdMirageInstancer;
 
 class HdMirageMesh final : public HdMesh /*, public HdMirageRprimBase*/
 {
@@ -44,6 +45,15 @@ private:
                          HdDirtyBits *dirtyBits,
                          HdMeshReprDesc const &desc);
 
+    // (Re-)registers a Mirage::PointInstancer covering this mesh's
+    // instances, when this mesh is a UsdGeomPointInstancer prototype
+    // (GetInstancerId() non-empty) - see Sync()'s instancing block and
+    // instancer.h's class doc comment for why the prototype (not
+    // HdMirageInstancer) is what builds and adds the Scene entry.
+    void _SyncInstancer(HdSceneDelegate *sceneDelegate,
+                        HdMirageRenderParam *renderParam,
+                        Mirage::Scene &scene);
+
 private:
     // Cached scene data. VtArrays are reference counted, so as long as we
     // only call const accessors keeping them around doesn't incur a buffer
@@ -51,6 +61,14 @@ private:
     HdMeshTopology _topology;
     VtIntArray _faceVertexIndices;
     VtVec3fArray _points;
+
+    // End-of-shutter vertex snapshot for deforming (2-keyframe) motion blur,
+    // parallel to _points (same index space) - see the SamplePrimvar block
+    // in _PopulateRtMesh. Empty (the default) means "static mesh, no
+    // deformation", mirroring Mirage::Mesh::verticesEnd/HasMotion()'s own
+    // convention; only non-empty when the scene delegate reported >= 2 time
+    // samples of matching size for this prim's "points" primvar.
+    VtVec3fArray _pointsEnd;
 
     // "st" UV primvar - see _PopulateRtMesh's UV block. Two representations
     // are needed because face-varying UVs (one value per face corner, e.g.
@@ -88,6 +106,22 @@ private:
     bool _addedToScene = false;
     Mirage::Mesh *_sceneMeshPtr = nullptr;
     size_t _primitiveIndex = 0;
+
+    // Index into Scene::meshes (Scene::AddMesh's return value) - stable
+    // across resyncs since scene.meshes reallocating its unique_ptr<Mesh>
+    // vector never invalidates an already-assigned index. -1 until the
+    // first successful add. Only meaningful once _addedToScene is true;
+    // used to populate Mirage::PointInstancer::meshIndex when this mesh is
+    // a UsdGeomPointInstancer prototype (see _SyncInstancer) - unused
+    // (harmless) for a non-prototype mesh.
+    int32_t _meshIndex = -1;
+
+    // Cached Scene::materials index for this mesh's bound material (see the
+    // DirtyMaterialId handling in Sync()) - kept here in addition to (not
+    // instead of) scene.primitives[_primitiveIndex].materialIndex because a
+    // prototype mesh has no Scene::primitives entry of its own for
+    // HdMirageInstancer to read a material index from.
+    int32_t _materialIndex = -1;
 
     // This class does not support copying.
     HdMirageMesh(const HdMirageMesh &) = delete;
