@@ -57,6 +57,23 @@ public:
 
 	void SetShutterRange(const GfRange1d &r) { m_shutter_range = r; }
 
+	// Mirage v1.2.0 physical camera parameters (Camera::focalLength/
+	// sensorWidth/sensorHeight/fStop). All optional/opt-in on the Mirage
+	// side (0 = unset); mirrors the same USD focalLength/horizontalAperture/
+	// verticalAperture/fStop tokens already read for the legacy DoF/FOV path
+	// above - see camera.cpp's DirtyParams block. Deliberately does NOT
+	// include shutterSpeed/iso (Camera::ComputeExposureMultiplier's other
+	// two inputs): UsdGeomCamera's exposure:time/exposure:iso/exposure:fStop
+	// attributes have non-zero schema fallbacks (1.0/100.0/1.0) that are
+	// present even when never authored, so wiring them here would silently
+	// enable a ~17% exposure multiplier on every existing scene instead of
+	// being a true opt-in. Left as a deliberate gap for this pass.
+	void SetPhysicalCameraParams(
+		double focalLengthMm,
+		double sensorWidthMm,
+		double sensorHeightMm,
+		double fStop);
+
 private:
 	bool IsPerspective() const;
 	void Create(HdMirageRenderParam *renderParam);
@@ -105,6 +122,13 @@ private:
 
 	/* Shutter range. */
 	GfRange1d m_shutter_range;
+
+	/* Physical camera parameters (Mirage v1.2.0). 0 = unset, matching
+	   Mirage::Camera's own opt-in convention. */
+	double m_physical_focal_length{0.0};
+	double m_physical_sensor_width{0.0};
+	double m_physical_sensor_height{0.0};
+	double m_physical_fstop{0.0};
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

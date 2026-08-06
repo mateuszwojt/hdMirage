@@ -41,8 +41,33 @@ bool HdMirageCameraData::UpdateExportedCamera(
 	m_aperture_min = new_data.m_aperture_min;
 	m_aperture_max = new_data.m_aperture_max;
 
+	/* Copy physical camera params unconditionally too, same as above - Create()
+	   (re)applies them to m_camera every call below, so this object's members
+	   must always hold the latest values even when Create() doesn't rebuild
+	   the underlying Mirage::Camera. */
+	m_physical_focal_length = new_data.m_physical_focal_length;
+	m_physical_sensor_width = new_data.m_physical_sensor_width;
+	m_physical_sensor_height = new_data.m_physical_sensor_height;
+	m_physical_fstop = new_data.m_physical_fstop;
+
 	/* Create the nodes now that we know which kind of projection is used. */
 	Create(renderParam);
+
+	/* Apply physical camera params every call (not just on change) - Create()
+	   may have just rebuilt m_camera from scratch (fresh Mirage::Camera()
+	   defaults), so these must be reapplied unconditionally rather than
+	   relying on the change-detection used for fov/DoF below. Cheap (four
+	   floats), and EffectiveFov()/EffectiveApertureDiameter() are no-ops
+	   (fall back to the legacy fov/aperture fields) whenever focalLength/
+	   fStop are left at 0, so this is safe for cameras that never author
+	   them. */
+	if (m_camera)
+	{
+		m_camera->focalLength = static_cast<float>(m_physical_focal_length);
+		m_camera->sensorWidth = static_cast<float>(m_physical_sensor_width);
+		m_camera->sensorHeight = static_cast<float>(m_physical_sensor_height);
+		m_camera->fStop = static_cast<float>(m_physical_fstop);
+	}
 
 	// Update camera transform
 	if (m_transform.count != new_data.m_transform.count ||
@@ -242,6 +267,18 @@ void HdMirageCameraData::SetDoF(
 	m_dof_focallength = focallength;
 	m_dof_fstop = fstop;
 	m_dof_focaldistance = focaldistance;
+}
+
+void HdMirageCameraData::SetPhysicalCameraParams(
+	double focalLengthMm,
+	double sensorWidthMm,
+	double sensorHeightMm,
+	double fStop)
+{
+	m_physical_focal_length = focalLengthMm;
+	m_physical_sensor_width = sensorWidthMm;
+	m_physical_sensor_height = sensorHeightMm;
+	m_physical_fstop = fStop;
 }
 
 bool HdMirageCameraData::IsPerspective() const

@@ -1,6 +1,7 @@
 #include "mesh.h"
 #include "camera.h"
 #include "instancer.h"
+#include "light.h"
 #include "material.h"
 #include "renderBuffer.h"
 #include "renderDelegate.h"
@@ -23,7 +24,28 @@ const TfTokenVector HdMirageRenderDelegate::SUPPORTED_RPRIM_TYPES =
 
 const TfTokenVector HdMirageRenderDelegate::SUPPORTED_SPRIM_TYPES = {
     HdPrimTypeTokens->camera,
-    HdPrimTypeTokens->material};
+    HdPrimTypeTokens->material,
+    // Mirage v1.2.0 light-facing features (punctual/area/dome) - see
+    // light.h/light.cpp. cylinderLight/meshLight/pluginLight/portalLight
+    // are deliberately not listed - Mirage has no matching representation.
+    HdPrimTypeTokens->sphereLight,
+    HdPrimTypeTokens->distantLight,
+    HdPrimTypeTokens->rectLight,
+    HdPrimTypeTokens->diskLight,
+    HdPrimTypeTokens->domeLight,
+    // NOT a UsdLux light type - this is HdxTaskController's legacy GlfSimple-
+    // Light-based headlight/camera-light representation. Declaring support
+    // is what matters, not translating its params (see light.h/light.cpp's
+    // no-op handling): HdxTaskController::_GetCameraLightType() only injects
+    // usdview's default camera light as `simpleLight` when the render index
+    // supports this type - otherwise it falls back to inserting it as a
+    // `distantLight` with a hardcoded DISTANT_LIGHT_INTENSITY = 15000.0
+    // (hdx/taskController.cpp), a magic number calibrated for Storm's legacy
+    // lighting convention, not a physically meaningful radiometric value.
+    // Without this, that fallback reads as a wildly over-bright sun in any
+    // scene relying on usdview's default/camera light instead of real scene
+    // lights.
+    HdPrimTypeTokens->simpleLight};
 
 const TfTokenVector HdMirageRenderDelegate::SUPPORTED_BPRIM_TYPES = {
     HdPrimTypeTokens->renderBuffer};
@@ -156,6 +178,10 @@ HdMirageRenderDelegate::CreateSprim(const TfToken &typeId, const SdfPath &sprimI
     {
         return new HdMirageMaterial(sprimId);
     }
+    else if (HdMirageLight::IsSupportedLightType(typeId))
+    {
+        return new HdMirageLight(sprimId, typeId);
+    }
     else
     {
         TF_CODING_ERROR(
@@ -174,6 +200,10 @@ HdMirageRenderDelegate::CreateFallbackSprim(const TfToken &typeId)
     else if (typeId == HdPrimTypeTokens->material)
     {
         return new HdMirageMaterial(SdfPath::EmptyPath());
+    }
+    else if (HdMirageLight::IsSupportedLightType(typeId))
+    {
+        return new HdMirageLight(SdfPath::EmptyPath(), typeId);
     }
     else
     {
@@ -274,15 +304,11 @@ void HdMirageRenderDelegate::_Setup()
     // Create new Mirage scene
     _scene = std::make_shared<Mirage::Scene>();
 
-    // hdMirage still has no Light Sprim support (material binding was added
-    // in a later pass - see material.h/HdMirageMaterial, mesh.cpp's
-    // DirtyMaterialId handling), so there is currently no way for a USD scene
-    // to put any light into the Mirage scene at all. Without a default
-    // ambient sky, every render would be pure black regardless of scene
-    // content - this modest neutral-gray sky is a renderer-level default (not material
-    // or light-prim support, both still out of scope), matching the common
-    // convention of falling back to ambient/sky lighting when a scene
-    // defines none of its own.
+    // Last-resort default: a scene with no DomeLight prim at all (light.cpp's
+    // HdMirageLight::_SyncDome now owns setting scene->sky whenever one
+    // exists, replacing this unconditionally) still needs *something* other
+    // than pure black to fall back to. Kept as a modest neutral-gray sky,
+    // matching the pre-light-support default this delegate always had.
     _scene->sky.horizon = Mirage::Vec3(0.45f, 0.45f, 0.5f);
     _scene->sky.zenith = Mirage::Vec3(0.15f, 0.15f, 0.2f);
 

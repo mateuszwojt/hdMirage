@@ -10,6 +10,10 @@
 
 #include <mirage/shaders/TextureLoader.h>
 
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+
 PXR_NAMESPACE_OPEN_SCOPE
 
 // UsdPreviewSurface/UsdUVTexture are hardcoded here rather than pulled from a
@@ -47,6 +51,133 @@ void HdMirageMaterial::Finalize(HdRenderParam *renderParam)
 
 namespace
 {
+    // Loads a UDIM tile set into one composited atlas Texture (Mirage
+    // v1.2.0's Tier-2 UDIM support - Texture::udimGridWidth/udimGridHeight,
+    // sampled via TextureSampling.h's UdimAtlasUV()). Ported from Mirage's
+    // own tools/scene_renderer/SceneRenderer.cpp::LoadUdimAtlas - this
+    // algorithm is not part of the Mirage::Mirage library target (only the
+    // CLI tool has it), so it must be duplicated here rather than called.
+    // `patternPath` must contain the literal token "<UDIM>" exactly once;
+    // every file in its directory matching "<prefix><digits><suffix>" is
+    // treated as one tile, keyed by the standard UDIM numbering
+    // (1001 + u + 10*v). Returns nullptr (warning via TF_WARN, same
+    // "missing/broken texture doesn't fail the whole scene load" convention
+    // as LoadTextureFromFile) if no tiles are found or tiles disagree on
+    // resolution.
+    std::unique_ptr<Mirage::Texture> LoadUdimAtlas(const std::string &patternPath, Mirage::TextureColorSpace space)
+    {
+        const std::string kToken = "<UDIM>";
+        size_t tokenPos = patternPath.find(kToken);
+        if (tokenPos == std::string::npos)
+            return nullptr;
+
+        std::string prefix = patternPath.substr(0, tokenPos);
+        std::string suffix = patternPath.substr(tokenPos + kToken.size());
+
+        std::filesystem::path dir = std::filesystem::path(prefix).parent_path();
+        std::string filePrefix = std::filesystem::path(prefix).filename().string();
+        if (dir.empty())
+            dir = ".";
+
+        struct Tile
+        {
+            int u, v;
+            std::unique_ptr<Mirage::Texture> tex;
+        };
+        std::vector<Tile> tiles;
+
+        std::error_code ec;
+        for (const auto &entry : std::filesystem::directory_iterator(dir, ec))
+        {
+            if (ec || !entry.is_regular_file())
+                continue;
+
+            std::string name = entry.path().filename().string();
+            if (name.size() <= filePrefix.size() + suffix.size())
+                continue;
+            if (name.compare(0, filePrefix.size(), filePrefix) != 0)
+                continue;
+            if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+                continue;
+
+            std::string digits = name.substr(filePrefix.size(), name.size() - filePrefix.size() - suffix.size());
+            if (digits.empty() || !std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c); }))
+                continue;
+
+            int udim = std::stoi(digits);
+            int u = (udim - 1001) % 10;
+            int v = (udim - 1001) / 10;
+            if (u < 0 || v < 0)
+            {
+                TF_WARN("HdMirageMaterial: skipping UDIM tile with out-of-range number %d (%s)",
+                         udim, name.c_str());
+                continue;
+            }
+
+            // generateMips=false - mips are generated once for the whole
+            // composited atlas below, not per-tile (only the atlas's own mip
+            // chain is ever sampled).
+            auto tex = Mirage::LoadTextureFromFile(entry.path().string(), space, /*generateMips=*/false);
+            if (!tex)
+                continue;
+
+            tiles.push_back(Tile{u, v, std::move(tex)});
+        }
+
+        if (tiles.empty())
+        {
+            TF_WARN("HdMirageMaterial: no UDIM tiles found matching pattern '%s'", patternPath.c_str());
+            return nullptr;
+        }
+
+        int tileW = tiles[0].tex->width;
+        int tileH = tiles[0].tex->height;
+        int gridW = 0, gridH = 0;
+        for (const auto &t : tiles)
+        {
+            gridW = std::max(gridW, t.u + 1);
+            gridH = std::max(gridH, t.v + 1);
+            if (t.tex->width != tileW || t.tex->height != tileH)
+            {
+                TF_WARN("HdMirageMaterial: UDIM tile resolution mismatch (expected %dx%d, got %dx%d) - "
+                         "rejecting UDIM set '%s'", tileW, tileH, t.tex->width, t.tex->height, patternPath.c_str());
+                return nullptr;
+            }
+        }
+
+        auto atlas = std::make_unique<Mirage::Texture>();
+        atlas->width = gridW * tileW;
+        atlas->height = gridH * tileH;
+        atlas->depth = 1;
+        atlas->udimGridWidth = gridW;
+        atlas->udimGridHeight = gridH;
+        size_t atlasTexelCount = (size_t)atlas->width * (size_t)atlas->height * 4;
+        atlas->data = new float[atlasTexelCount];
+        // Unpopulated cells (a sparse UDIM set, e.g. tiles 1001 and 1050 with
+        // nothing authored in between) stay black rather than garbage.
+        std::fill(atlas->data, atlas->data + atlasTexelCount, 0.0f);
+
+        for (const auto &t : tiles)
+        {
+            int originX = t.u * tileW;
+            int originY = t.v * tileH;
+            for (int y = 0; y < tileH; ++y)
+            {
+                const float *srcRow = t.tex->data + (size_t)y * tileW * 4;
+                float *dstRow = atlas->data + ((size_t)(originY + y) * atlas->width + originX) * 4;
+                std::copy(srcRow, srcRow + (size_t)tileW * 4, dstRow);
+            }
+        }
+
+        // Known artifact, accepted same as Mirage's own CLI tool: box-
+        // filtering across the whole atlas doesn't know about tile
+        // boundaries, so coarse mip levels visibly bleed neighboring tiles'
+        // edge texels together. A per-tile-padded atlas layout would fix
+        // this but is out of scope here.
+        atlas->GenerateMips();
+        return atlas;
+    }
+
     // Resolves `inputName` on `node` (within `network`) to a loaded texture,
     // if it's connected to a UsdUVTexture node - nullptr if unconnected, or
     // connected to something else (falls back to the node's own authored
@@ -102,7 +233,25 @@ namespace
                 space = Mirage::TextureColorSpace::eLinear;
         }
 
-        auto tex = Mirage::LoadTextureFromFile(resolvedPath, space);
+        // <UDIM> is USD's standard multi-tile texture convention - USD's asset
+        // resolver may or may not resolve a literal "<UDIM>"-templated path
+        // the same way it resolves a concrete file (no ArResolverContext-aware
+        // UDIM handling is wired up here), so this check runs on whatever
+        // ended up in resolvedPath above, resolved or raw-authored either way.
+        std::unique_ptr<Mirage::Texture> tex;
+        if (resolvedPath.find("<UDIM>") != std::string::npos)
+        {
+            tex = LoadUdimAtlas(resolvedPath, space);
+        }
+        else
+        {
+            // generateMips defaults to true - every ordinary (non-UDIM)
+            // texture load gets a full mip chain for free here. Deliberate,
+            // not an oversight: UDIM atlases must NOT also request per-tile
+            // mips (see LoadUdimAtlas, which explicitly passes false and
+            // generates mips once on the assembled atlas instead).
+            tex = Mirage::LoadTextureFromFile(resolvedPath, space);
+        }
         if (!tex)
         {
             TF_WARN("HdMirageMaterial: failed to load texture '%s' (authored path '%s')",

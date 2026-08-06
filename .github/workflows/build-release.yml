@@ -13,11 +13,11 @@ env:
   # against (confirmed working locally on macOS). Bump deliberately.
   USD_VERSION: v25.11
   # Pinned to the Mirage version this delegate has actually been built/
-  # tested against (normalTextureIndex/opacityTextureIndex, PointInstancer,
-  # Mesh::verticesEnd - all added in Mirage v1.1.0; see
-  # hdMirage/CMakeLists.txt's matching find_package(Mirage 1.1.0 ...) version
-  # constraint). Bump deliberately.
-  MIRAGE_VERSION: v1.1.0
+  # tested against (punctual lights, rect/disk area lights, Preetham sky
+  # IBL, physical camera params, texture mips + UDIM - all added in Mirage
+  # v1.2.0; see hdMirage/CMakeLists.txt's matching
+  # find_package(Mirage 1.2.0 ...) version constraint). Bump deliberately.
+  MIRAGE_VERSION: v1.2.0
 
 jobs:
   build:

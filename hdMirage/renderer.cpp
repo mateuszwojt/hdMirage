@@ -238,6 +238,14 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
     // usdview repro of this bug. Detect that and start a fresh accumulation
     // window, mirroring what needsRecreate already does for scene/backend/
     // dimension changes.
+    // EffectiveFov()/EffectiveApertureDiameter() (Mirage v1.2.0) resolve to
+    // the legacy fov/aperture fields whenever the physical camera params
+    // (focalLength/sensorHeight/fStop) are unset, so comparing against these
+    // instead of the raw legacy fields is a strict superset of the previous
+    // check - it now also catches a live edit to only the physical fields
+    // (e.g. fStop alone, DOF-only tweak in a DCC) that never touches fov/
+    // aperture directly, which would otherwise silently fail to reset
+    // accumulation and blend stale samples traced under the old DOF/FOV.
     bool cameraChanged = !_havePrevCamera ||
         _prevCameraPosition.x != _camera->position.x ||
         _prevCameraPosition.y != _camera->position.y ||
@@ -246,16 +254,16 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
         _prevCameraRotation.y != _camera->rotation.y ||
         _prevCameraRotation.z != _camera->rotation.z ||
         _prevCameraRotation.w != _camera->rotation.w ||
-        _prevCameraFov != _camera->fov ||
-        _prevCameraAperture != _camera->aperture ||
+        _prevCameraFov != _camera->EffectiveFov() ||
+        _prevCameraAperture != _camera->EffectiveApertureDiameter() ||
         _prevCameraFocalPoint != _camera->focalPoint;
 
     if (cameraChanged)
     {
         _prevCameraPosition = _camera->position;
         _prevCameraRotation = _camera->rotation;
-        _prevCameraFov = _camera->fov;
-        _prevCameraAperture = _camera->aperture;
+        _prevCameraFov = _camera->EffectiveFov();
+        _prevCameraAperture = _camera->EffectiveApertureDiameter();
         _prevCameraFocalPoint = _camera->focalPoint;
         _havePrevCamera = true;
 
@@ -289,7 +297,15 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
     renderOptions.filter = Mirage::Filter(_filterType, _filterWidth, _filterFalloff);
     renderOptions.mode = Mirage::ePathTrace;
     renderOptions.enableDOF = _enableDOF;
-    renderOptions.exposure = _exposure;
+    // Compose the artist-facing mirage:exposure render setting with the
+    // physical camera's shutterSpeed/iso/fStop-derived exposure (Mirage
+    // v1.2.0). ComputeExposureMultiplier() is a no-op 1.0 whenever those
+    // physical fields are unset (see cameraData.h's SetPhysicalCameraParams
+    // doc comment on why shutterSpeed/iso are deliberately never wired up
+    // from hdMirage today) - so in practice this composes with 1.0 and
+    // behaves exactly as before, until/unless something else in this
+    // process sets those fields directly.
+    renderOptions.exposure = _exposure * _camera->ComputeExposureMultiplier();
     renderOptions.limit = _limit;
     // The one Options field the renderer actually consults today (firefly
     // clamp on each path-traced sample, see Renderer.cpp's AddSample) -
