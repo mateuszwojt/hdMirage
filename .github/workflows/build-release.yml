@@ -12,6 +12,12 @@ env:
   # Pinned to the version this delegate has actually been built/tested
   # against (confirmed working locally on macOS). Bump deliberately.
   USD_VERSION: v25.11
+  # Pinned to the Mirage version this delegate has actually been built/
+  # tested against (normalTextureIndex/opacityTextureIndex, PointInstancer,
+  # Mesh::verticesEnd - all added in Mirage v1.1.0; see
+  # hdMirage/CMakeLists.txt's matching find_package(Mirage 1.1.0 ...) version
+  # constraint). Bump deliberately.
+  MIRAGE_VERSION: v1.1.0
 
 jobs:
   build:
@@ -34,6 +40,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mateuszwojt/Mirage
+          ref: ${{ env.MIRAGE_VERSION }}
           path: mirage
 
       - name: Install Linux build dependencies
@@ -92,7 +99,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: mirage/build/_deps
-          key: fetchcontent-${{ matrix.platform }}-${{ hashFiles('mirage/mirage/kernels/CMakeLists.txt') }}
+          key: fetchcontent-${{ matrix.platform }}-${{ env.MIRAGE_VERSION }}-${{ hashFiles('mirage/mirage/kernels/CMakeLists.txt') }}
 
       - name: Configure Mirage
         run: cmake -S mirage -B mirage/build -G Ninja -DCMAKE_BUILD_TYPE=Release

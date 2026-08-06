@@ -23,6 +23,8 @@ TF_DEFINE_PRIVATE_TOKENS(
     (diffuseColor)
     (roughness)
     (metallic)
+    (opacity)
+    (normal)
     (file)
     (sourceColorSpace)
     (sRGB)
@@ -147,6 +149,23 @@ namespace
         if (it != node.parameters.end() && it->second.IsHolding<float>())
             *scalarOut = it->second.UncheckedGet<float>();
     }
+
+    // Tangent-space normal map input. Unlike ResolveColorInput/
+    // ResolveScalarInput, there is no scalar fallback - an unconnected
+    // `normal` input just leaves `*textureIndex` untouched (-1, Mirage's
+    // documented "no perturbation" state; see NormalMapping.h/Material.h).
+    // Always loaded as eLinear, never eSRGB - a normal map is not a color,
+    // and NormalMapping.h's ApplyNormalMap expects the raw, un-decoded
+    // [0,1] texel.
+    void ResolveNormalInput(HdMaterialNetwork2 const &network, HdMaterialNode2 const &node, TfToken const &paramName,
+                             Mirage::Scene &scene, int *textureIndex)
+    {
+        std::string resolvedPath;
+        if (auto tex = ResolveTextureInput(network, node, paramName, Mirage::TextureColorSpace::eLinear, &resolvedPath))
+        {
+            *textureIndex = scene.FindOrAddTexture(resolvedPath, std::move(tex));
+        }
+    }
 }
 
 void HdMirageMaterial::_TranslateMaterial(HdSceneDelegate *sceneDelegate, HdMirageRenderParam *renderParam)
@@ -175,6 +194,14 @@ void HdMirageMaterial::_TranslateMaterial(HdSceneDelegate *sceneDelegate, HdMira
                                     &mat->roughnessTextureIndex, &mat->roughness);
                 ResolveScalarInput(network2, surfaceNode, _tokens->metallic, scene,
                                     &mat->metallicTextureIndex, &mat->metallic);
+                // `opacityThreshold` is deliberately not translated - Mirage's
+                // opacity model is purely stochastic accept/reject (see
+                // Material::opacity's doc comment), it has no hard-threshold
+                // cutout mode to map that input onto.
+                ResolveScalarInput(network2, surfaceNode, _tokens->opacity, scene,
+                                    &mat->opacityTextureIndex, &mat->opacity);
+                ResolveNormalInput(network2, surfaceNode, _tokens->normal, scene,
+                                    &mat->normalTextureIndex);
             }
             else if (nodeIt != network2.nodes.end())
             {

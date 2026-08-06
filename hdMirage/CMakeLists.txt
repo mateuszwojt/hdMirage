@@ -15,7 +15,10 @@ endif()
 # only exists if something calls find_package(OpenMP) first.
 find_package(OpenMP)
 
-find_package(Mirage CONFIG REQUIRED)
+# Pinned to the Mirage version this delegate has actually been built/tested
+# against (normalTextureIndex/opacityTextureIndex, PointInstancer,
+# Mesh::verticesEnd - all added in Mirage v1.1.0). Bump deliberately.
+find_package(Mirage 1.1.0 CONFIG REQUIRED)
 
 set(LIB_TARGET ${HYDRAMIRAGE_TARGET_PREFIX}hdMirage)
 add_library(
@@ -24,6 +27,7 @@ add_library(
 	camera.cpp
 	cameraData.cpp
 	debugCodes.cpp
+	instancer.cpp
 	material.cpp
 	mesh.cpp
 	renderBuffer.cpp

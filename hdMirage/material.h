@@ -16,6 +16,12 @@ class HdMirageRenderParam;
 /// pre-M10 behavior every mesh got unconditionally), with a one-time warning
 /// so a silently-wrong-looking render is at least diagnosable.
 ///
+/// Translated UsdPreviewSurface inputs: diffuseColor, roughness, metallic,
+/// opacity, and normal (each scalar/color-or-texture, except normal which is
+/// texture-only - see ResolveNormalInput in material.cpp). `opacityThreshold`
+/// is not translated - Mirage's opacity model is purely stochastic
+/// accept/reject cutout, with no hard-threshold mode to map it onto.
+///
 /// Only UsdPreviewSurface is targeted (not MaterialX or other shading
 /// networks) - see the plan's Deferrals. Only vertex-interpolated "st" UV
 /// primvars are read by the mesh side (mesh.cpp) - arbitrary/multiple named
