@@ -34,9 +34,6 @@ public:
 private:
 	void SyncProjectionMatrix(
 		HdMirageCameraData &sync_data);
-		
-	// Compute the projection matrix from the scene delegate
-	GfMatrix4d ComputeProjectionMatrix() const;
 
 	HdMirageCameraData m_exported_data;
 };

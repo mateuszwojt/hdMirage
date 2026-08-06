@@ -7,7 +7,6 @@
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/tokens.h>
-#include <pxr/base/gf/math.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -75,6 +74,30 @@ void HdMirageCamera::Sync(
 			data.DisableDoF();
 		}
 
+		/* Physical camera params (Mirage v1.2.0): focalLength/aperture are
+		   already in mm ("tenths of a world unit", matching Mirage's mm
+		   convention for the common cm-world-unit USD stage). fStop reuses
+		   v_fstop read above - its 0.0 schema default already means "no
+		   DOF/no physical aperture", so passing it through unconditionally
+		   (rather than gating on > 0.0f like the legacy DoF path) is safe:
+		   Mirage's EffectiveApertureDiameter()/ComputeExposureMultiplier()
+		   already treat fStop <= 0 as unset. See cameraData.h's
+		   SetPhysicalCameraParams doc comment for why shutterSpeed/iso are
+		   deliberately not wired here. */
+		VtValue v_hAperture = sceneDelegate->GetCameraParamValue(
+			GetId(), HdCameraTokens->horizontalAperture);
+		VtValue v_vAperture = sceneDelegate->GetCameraParamValue(
+			GetId(), HdCameraTokens->verticalAperture);
+		if (v_focallength.IsHolding<float>() &&
+		    v_hAperture.IsHolding<float>() && v_vAperture.IsHolding<float>())
+		{
+			data.SetPhysicalCameraParams(
+				v_focallength.Get<float>(),
+				v_hAperture.Get<float>(),
+				v_vAperture.Get<float>(),
+				v_fstop.IsHolding<float>() ? v_fstop.Get<float>() : 0.0f);
+		}
+
 		/* Shutter for motion blur. */
 		VtValue v_shutteropen = sceneDelegate->GetCameraParamValue(
 			GetId(), HdCameraTokens->shutterOpen);
@@ -120,33 +143,17 @@ void HdMirageCamera::Sync(
 void HdMirageCamera::SyncProjectionMatrix(
 	HdMirageCameraData &sync_data)
 {
-	const GfMatrix4d &proj = ComputeProjectionMatrix();
+	// HdCamera::ComputeProjectionMatrix() (non-virtual) already builds the
+	// real projection matrix from this Sprim's just-synced horizontalAperture/
+	// verticalAperture/focalLength/clippingRange/projection (via GfCamera's
+	// frustum, honoring window-conform policy etc.) - call it explicitly by
+	// qualified name so it can't be accidentally shadowed again by a same-
+	// named derived method (see the removed HdMirageCamera::
+	// ComputeProjectionMatrix() stub this replaces, which ignored the real
+	// camera entirely and hardcoded a 60deg/16:9 projection for every
+	// camera).
+	const GfMatrix4d &proj = HdCamera::ComputeProjectionMatrix();
 	sync_data.SetProjectionMatrix(proj);
-}
-
-GfMatrix4d HdMirageCamera::ComputeProjectionMatrix() const
-{
-    // Default to identity matrix
-    GfMatrix4d projMatrix(1.0);
-    
-    // In a real implementation, we would get the projection matrix from the scene delegate
-    // For now, just return a default perspective projection matrix
-    double aspect = 16.0 / 9.0;  // Default aspect ratio
-    double fovy = 60.0;          // Default field of view in degrees
-    double nearPlane = 0.1;      // Default near plane
-    double farPlane = 1000.0;    // Default far plane
-    
-    // Calculate perspective projection matrix
-    double tanHalfFovy = tan(GfDegreesToRadians(fovy) / 2.0);
-    
-    projMatrix[0][0] = 1.0 / (aspect * tanHalfFovy);
-    projMatrix[1][1] = 1.0 / tanHalfFovy;
-    projMatrix[2][2] = -(farPlane + nearPlane) / (farPlane - nearPlane);
-    projMatrix[2][3] = -1.0;
-    projMatrix[3][2] = -(2.0 * farPlane * nearPlane) / (farPlane - nearPlane);
-    projMatrix[3][3] = 0.0;
-    
-    return projMatrix;
 }
 
 HdDirtyBits HdMirageCamera::GetInitialDirtyBitsMask() const

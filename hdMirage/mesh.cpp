@@ -1,5 +1,6 @@
 #include "mesh.h"
 
+#include "gfConversions.h"
 #include "instancer.h"
 #include "material.h"
 #include "renderDelegate.h"
@@ -25,40 +26,6 @@
 #include "mirage/utils/Util.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
-
-namespace
-{
-    // Decomposes a USD instance-placement matrix into Mirage's rigid +
-    // uniform-scale Transform representation (position + quaternion + one
-    // scalar `s` - see mirage/math/Transform.h). GfTransform's matrix
-    // constructor does the actual decomposition (translation/rotation/
-    // scale, ignoring shear/scaleOrientation, which Mirage has no
-    // representation for either). A non-uniform "instanceScales" primvar
-    // degrades to the geometric mean of its three axes - Mirage's Transform
-    // has no anisotropic-scale representation to map it onto - same "safe
-    // approximation, not a crash" convention as this file's other
-    // unsupported/malformed-data fallbacks.
-    Mirage::Transform GfMatrixToMirageTransform(const GfMatrix4d &m)
-    {
-        GfTransform xf(m);
-        GfVec3d t = xf.GetTranslation();
-        GfQuatd q = xf.GetRotation().GetQuat();
-        GfVec3d s = xf.GetScale();
-
-        float uniformScale = static_cast<float>(std::cbrt(std::abs(s[0] * s[1] * s[2])));
-
-        const GfVec3d &qi = q.GetImaginary();
-        // Mirage::Quat constructor expects (x, y, z, w) order - see
-        // cameraData.cpp's identical convention note.
-        Mirage::Quat mirageQuat(
-            static_cast<float>(qi[0]), static_cast<float>(qi[1]), static_cast<float>(qi[2]),
-            static_cast<float>(q.GetReal()));
-
-        return Mirage::Transform(
-            Mirage::Vec3(static_cast<float>(t[0]), static_cast<float>(t[1]), static_cast<float>(t[2])),
-            mirageQuat, uniformScale);
-    }
-}
 
 HdMirageMesh::HdMirageMesh(
     SdfPath const &id)

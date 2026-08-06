@@ -16,9 +16,15 @@ endif()
 find_package(OpenMP)
 
 # Pinned to the Mirage version this delegate has actually been built/tested
-# against (normalTextureIndex/opacityTextureIndex, PointInstancer,
-# Mesh::verticesEnd - all added in Mirage v1.1.0). Bump deliberately.
-find_package(Mirage 1.1.0 CONFIG REQUIRED)
+# against. v1.2.0 adds: punctual lights (Scene::lights, PunctualLight.h),
+# rect/disk area lights (Primitive::eRect/eDisk, PointInstancer::rectWidth/
+# rectHeight/diskRadius), Preetham sky IBL (Skylight::BakePreethamSky),
+# physical camera params (Camera::focalLength/sensorWidth/sensorHeight/
+# fStop/shutterSpeed/iso, EffectiveFov/EffectiveApertureDiameter/
+# ComputeExposureMultiplier), and texture mips + UDIM (Texture::mipCount/
+# mipData/udimGridWidth/udimGridHeight, LoadTextureFromFile's generateMips
+# arg, TextureSampling.h's UdimAtlasUV/mipLevel params). Bump deliberately.
+find_package(Mirage 1.2.0 CONFIG REQUIRED)
 
 set(LIB_TARGET ${HYDRAMIRAGE_TARGET_PREFIX}hdMirage)
 add_library(
@@ -28,6 +34,7 @@ add_library(
 	cameraData.cpp
 	debugCodes.cpp
 	instancer.cpp
+	light.cpp
 	material.cpp
 	mesh.cpp
 	renderBuffer.cpp
