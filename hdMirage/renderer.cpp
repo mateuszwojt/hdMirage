@@ -4,9 +4,22 @@
 #include "renderParam.h"
 
 #include <pxr/base/gf/vec2f.h>
+#include "mirage/filter/NLM.h"
 #include "mirage/utils/Util.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
 PXR_NAMESPACE_OPEN_SCOPE
+
+namespace HdMirageAovTokens
+{
+    const TfToken albedo("mirage:albedo");
+    const TfToken position("mirage:P");
+    const TfToken uv("mirage:uv");
+}
 
 HdMirageRenderer::HdMirageRenderer()
     : _width(512), _height(512), _pixelsWidth(0), _pixelsHeight(0),
@@ -23,6 +36,10 @@ HdMirageRenderer::~HdMirageRenderer()
     delete[] _aovDepth;
     delete[] _aovNormal;
     delete[] _aovPrimId;
+    delete[] _aovAlbedo;
+    delete[] _aovPosition;
+    delete[] _aovUv;
+    delete[] _denoisedPixels;
 }
 
 void HdMirageRenderer::SetScene(std::shared_ptr<Mirage::Scene> scene)
@@ -75,6 +92,18 @@ void HdMirageRenderer::SetFilter(Mirage::FilterType type, float width, float fal
     _filterType = type;
     _filterWidth = width;
     _filterFalloff = falloff;
+}
+
+void HdMirageRenderer::SetAccumulateAovs(bool accumulateAovs)
+{
+    _accumulateAovs = accumulateAovs;
+}
+
+void HdMirageRenderer::SetDenoise(bool enableDenoise, float radius, float falloff)
+{
+    _enableDenoise = enableDenoise;
+    _denoiseRadius = radius;
+    _denoiseFalloff = falloff;
 }
 
 Mirage::Renderer *HdMirageRenderer::_CreateBackend(Mirage::RenderType requested)
@@ -200,11 +229,19 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
         delete[] _aovDepth;
         delete[] _aovNormal;
         delete[] _aovPrimId;
+        delete[] _aovAlbedo;
+        delete[] _aovPosition;
+        delete[] _aovUv;
+        delete[] _denoisedPixels;
         _pixels = new Mirage::Color[_width * _height];
         _resolvedPixels = new Mirage::Color[_width * _height];
         _aovDepth = new Mirage::Color[_width * _height];
         _aovNormal = new Mirage::Color[_width * _height];
         _aovPrimId = new Mirage::Color[_width * _height];
+        _aovAlbedo = new Mirage::Color[_width * _height];
+        _aovPosition = new Mirage::Color[_width * _height];
+        _aovUv = new Mirage::Color[_width * _height];
+        _denoisedPixels = new Mirage::Color[_width * _height];
         _pixelsWidth = _width;
         _pixelsHeight = _height;
     }
@@ -313,23 +350,97 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
     // length, silently producing an all-black CPU render.
     renderOptions.clamp = _clamp;
 
-    // depth/normal/primId are single-valued per-pixel snapshots, not noisy
-    // Monte Carlo estimates like color - only request (and, on the GPU
-    // backend, only pay the readback cost for) them on the first call of a
-    // fresh accumulation window, not on every progressive-refinement call.
-    bool aovsBound = (aovs.depth || aovs.normal || aovs.primId);
-    if (aovsBound && !_aovsWrittenThisWindow)
+    // Mirage v1.3.0 Options::accumulateAovs has no effect on the GPU/Vulkan
+    // backend (its AOV buffers are already overwritten-not-accumulated by
+    // construction) - warn once so a user enabling mirage:accumulateAovs on
+    // the GPU backend isn't left silently getting first-hit snapshots
+    // instead of the running mean they asked for.
+    if (_accumulateAovs && _activeBackend == Mirage::eGpu && !_warnedAccumulateAovsGpu)
     {
-        renderOptions.aovMask = Mirage::kAovDepth | Mirage::kAovNormal | Mirage::kAovPrimId;
+        TF_WARN(
+            "hdMirage: mirage:accumulateAovs has no effect on the GPU backend "
+            "(Mirage v1.3.0 only implements AOV accumulation in the CPU "
+            "backend) - AOV buffers will remain first-hit snapshots. Switch "
+            "mirage:renderBackend to \"cpu\" to accumulate AOVs.");
+        _warnedAccumulateAovsGpu = true;
+    }
+
+    // Whether denoise (Mirage v1.3.0) will actually run this call - only on
+    // the call that reaches convergence, see the denoise call site below.
+    // Computed early (rather than alongside `converged` further down) since
+    // it needs to force-include the albedo/normal guide-buffer AOVs into
+    // this call's aovMask even if the host hasn't bound those Hd AOV
+    // buffers itself.
+    bool denoiseWillRunThisCall = _enableDenoise && (_accumulatedSamples + 1 >= _maxSamples);
+
+    // depth/normal/primId/albedo are single-valued per-pixel snapshots, not
+    // noisy Monte Carlo estimates like color - by default only request (and,
+    // on the GPU backend, only pay the readback cost for) them on the first
+    // call of a fresh accumulation window, not on every progressive-
+    // refinement call. mirage:accumulateAovs (Mirage v1.3.0) inverts that for
+    // depth/normal/albedo - it wants a running mean recomputed every call,
+    // same as color - but primId is deliberately excluded from that even
+    // when the setting is on (Mirage's own docs note primId is categorical
+    // data that shouldn't be averaged), so it keeps the original "first call
+    // of the window only" gating unconditionally.
+    bool aovsBound = (aovs.depth || aovs.normal || aovs.primId || aovs.albedo ||
+                       aovs.position || aovs.uv);
+    bool wantAovsThisCall = (aovsBound || denoiseWillRunThisCall) &&
+        (_accumulateAovs || !_aovsWrittenThisWindow);
+    if (wantAovsThisCall)
+    {
+        renderOptions.aovMask = Mirage::kAovDepth | Mirage::kAovNormal | Mirage::kAovAlbedo;
+        if (!_accumulateAovs || !_aovsWrittenThisWindow)
+        {
+            renderOptions.aovMask |= Mirage::kAovPrimId;
+        }
+    }
+    // Denoise's albedo/normal guide buffers must be populated on the exact
+    // call that will run NonLocalMeansFilter, regardless of whether the
+    // above accumulation-window gating would otherwise have skipped it.
+    if (denoiseWillRunThisCall)
+    {
+        renderOptions.aovMask |= Mirage::kAovAlbedo | Mirage::kAovNormal;
     }
 
     Mirage::AovBuffers aovBuffers;
     aovBuffers.depth = _aovDepth;
     aovBuffers.normal = _aovNormal;
     aovBuffers.primId = _aovPrimId;
+    aovBuffers.albedo = _aovAlbedo;
+
+    // Tier B / named AOVs (Mirage v1.3.0, CPU backend only) - follow the
+    // same "first-hit snapshot, gated by wantAovsThisCall" convention as the
+    // fixed AovType set above; never affected by accumulateAovs (Mirage's
+    // flag only covers the AovType bitmask fields, not `named`). Only an
+    // entry actually bound by the host is requested, avoiding wasted work
+    // computing an AOV nothing will read.
+    std::vector<Mirage::NamedAov> namedAovs;
+    if (wantAovsThisCall)
+    {
+        if (aovs.position)
+        {
+            namedAovs.push_back(Mirage::NamedAov{"P", _aovPosition});
+        }
+        if (aovs.uv)
+        {
+            namedAovs.push_back(Mirage::NamedAov{"uv", _aovUv});
+        }
+    }
+    aovBuffers.named = namedAovs;
+
+    renderOptions.accumulateAovs = _accumulateAovs;
 
     _renderer->Render(*_camera, renderOptions, _pixels, &aovBuffers);
     ++_accumulatedSamples;
+
+    // Hoisted above the write-out loops (was previously computed just
+    // before SetConverged) - the Mirage v1.3.0 denoise call site below needs
+    // to know whether this is the converged call before deciding whether to
+    // run NonLocalMeansFilter. Depends only on _accumulatedSamples/
+    // _maxSamples, not on anything the write-out loops below produce, so
+    // hoisting is safe.
+    bool converged = (_accumulatedSamples >= _maxSamples);
 
     Mirage::Color *resolved = _pixels;
     if (_activeBackend != Mirage::eGpu)
@@ -349,6 +460,25 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
     }
     // Else: the GPU backend already resolved a full running average into
     // _pixels this call - use it directly.
+
+    // Mirage v1.3.0 NonLocalMeansFilter denoise (mirage/filter/NLM.h) - not
+    // applied by Mirage::Renderer::Render() itself (a caller-side
+    // post-process, see SetDenoise's doc comment), and deliberately run only
+    // once, on the call that reaches convergence - denoising a still-noisy
+    // intermediate frame and re-denoising a slightly-less-noisy one every
+    // subsequent call would be wasted O(width*height*radius^2) work for a
+    // result that's about to be replaced anyway, and matches
+    // tools/scene_renderer/SceneRenderer.cpp's own batch precedent (denoise
+    // runs once, after the render loop, not per-sample). guideAlbedo/
+    // guideNormal are populated by the denoiseWillRunThisCall forcing above.
+    Mirage::Color *colorSource = resolved;
+    if (_enableDenoise && converged)
+    {
+        int radius = std::max(1, static_cast<int>(std::lround(_denoiseRadius)));
+        Mirage::NonLocalMeansFilter(resolved, _denoisedPixels, _width, _height,
+                                     _denoiseFalloff, radius, _aovAlbedo, _aovNormal);
+        colorSource = _denoisedPixels;
+    }
 
     uint8_t *bufferData = static_cast<uint8_t *>(renderBuffer->Map());
     if (!bufferData)
@@ -372,7 +502,7 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
         {
             unsigned int srcIndex = y * _width + x;
             unsigned int dstIndex = dstRow * _width + x;
-            Mirage::Color &pixel = resolved[srcIndex];
+            Mirage::Color &pixel = colorSource[srcIndex];
             float *dst = reinterpret_cast<float *>(bufferData) + (dstIndex * 4);
             dst[0] = pixel.x;
             dst[1] = pixel.y;
@@ -441,10 +571,71 @@ void HdMirageRenderer::Render(HdMirageRenderBuffer *renderBuffer, HdMirageRender
                 aovs.primId->Unmap();
             }
         }
+        // Mirage v1.3.0: albedo, same 3-channel shape as normal above.
+        if (aovs.albedo)
+        {
+            if (float *albedoData = static_cast<float *>(aovs.albedo->Map()))
+            {
+                for (unsigned int y = 0; y < _height; ++y)
+                {
+                    unsigned int dstRow = _height - 1 - y;
+                    for (unsigned int x = 0; x < _width; ++x)
+                    {
+                        Mirage::Color &a = _aovAlbedo[y * _width + x];
+                        float *dst = albedoData + (dstRow * _width + x) * 3;
+                        dst[0] = a.x;
+                        dst[1] = a.y;
+                        dst[2] = a.z;
+                    }
+                }
+                aovs.albedo->Unmap();
+            }
+        }
+        // Mirage v1.3.0 Tier B named AOVs - "P" (world-space hit position,
+        // 3-channel, same shape as normal/albedo).
+        if (aovs.position)
+        {
+            if (float *positionData = static_cast<float *>(aovs.position->Map()))
+            {
+                for (unsigned int y = 0; y < _height; ++y)
+                {
+                    unsigned int dstRow = _height - 1 - y;
+                    for (unsigned int x = 0; x < _width; ++x)
+                    {
+                        Mirage::Color &p = _aovPosition[y * _width + x];
+                        float *dst = positionData + (dstRow * _width + x) * 3;
+                        dst[0] = p.x;
+                        dst[1] = p.y;
+                        dst[2] = p.z;
+                    }
+                }
+                aovs.position->Unmap();
+            }
+        }
+        // "uv" (surface UV, 2-channel - only .x/.y of the underlying
+        // Mirage::Color are meaningful, same convention as primId using only
+        // .x).
+        if (aovs.uv)
+        {
+            if (float *uvData = static_cast<float *>(aovs.uv->Map()))
+            {
+                for (unsigned int y = 0; y < _height; ++y)
+                {
+                    unsigned int dstRow = _height - 1 - y;
+                    for (unsigned int x = 0; x < _width; ++x)
+                    {
+                        Mirage::Color &uv = _aovUv[y * _width + x];
+                        float *dst = uvData + (dstRow * _width + x) * 2;
+                        dst[0] = uv.x;
+                        dst[1] = uv.y;
+                    }
+                }
+                aovs.uv->Unmap();
+            }
+        }
         _aovsWrittenThisWindow = true;
     }
 
-    bool converged = (_accumulatedSamples >= _maxSamples);
     renderBuffer->SetConverged(converged);
     renderParam->SetConverged(converged);
 
