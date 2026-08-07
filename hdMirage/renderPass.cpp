@@ -49,6 +49,12 @@ void HdMirageRenderPass::_Execute(HdRenderPassStateSharedPtr const &renderPassSt
     HdMirageRenderBuffer *depthBuffer = nullptr;
     HdMirageRenderBuffer *normalBuffer = nullptr;
     HdMirageRenderBuffer *primIdBuffer = nullptr;
+    // Mirage v1.3.0 AOVs - see HdMirageAovTokens's doc comment (renderer.h)
+    // for why these use a mirage:-namespaced name rather than an
+    // HdAovTokens entry.
+    HdMirageRenderBuffer *albedoBuffer = nullptr;
+    HdMirageRenderBuffer *positionBuffer = nullptr;
+    HdMirageRenderBuffer *uvBuffer = nullptr;
     for (HdRenderPassAovBinding const &binding : renderPassState->GetAovBindings())
     {
         auto *buffer = static_cast<HdMirageRenderBuffer *>(binding.renderBuffer);
@@ -67,6 +73,18 @@ void HdMirageRenderPass::_Execute(HdRenderPassStateSharedPtr const &renderPassSt
         else if (binding.aovName == HdAovTokens->primId)
         {
             primIdBuffer = buffer;
+        }
+        else if (binding.aovName == HdMirageAovTokens::albedo)
+        {
+            albedoBuffer = buffer;
+        }
+        else if (binding.aovName == HdMirageAovTokens::position)
+        {
+            positionBuffer = buffer;
+        }
+        else if (binding.aovName == HdMirageAovTokens::uv)
+        {
+            uvBuffer = buffer;
         }
     }
 
@@ -129,7 +147,8 @@ void HdMirageRenderPass::_Execute(HdRenderPassStateSharedPtr const &renderPassSt
         TF_DEBUG(HD_MIRAGE_RENDER).Msg("Rendering to buffer with dimensions: %d x %d\n",
                 colorBuffer->GetWidth(), colorBuffer->GetHeight());
         _renderer->Render(colorBuffer, _renderParam,
-                           HdMirageRenderer::AovRequest{depthBuffer, normalBuffer, primIdBuffer});
+                           HdMirageRenderer::AovRequest{depthBuffer, normalBuffer, primIdBuffer,
+                                                          albedoBuffer, positionBuffer, uvBuffer});
     } else {
         TF_WARN("No renderer available for rendering");
     }

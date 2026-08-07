@@ -9,6 +9,8 @@
 #include "renderPass.h"
 #include "renderer.h"
 
+#include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec3f.h>
 #include <pxr/imaging/hd/bprim.h>
 #include <pxr/imaging/hd/camera.h>
 #include <pxr/imaging/hd/rprim.h>
@@ -145,6 +147,13 @@ void HdMirageRenderDelegate::CommitResources(HdChangeTracker *tracker)
         GetRenderSetting<bool>(TfToken("mirage:filterGaussian"), false) ? Mirage::eFilterGaussian : Mirage::eFilterBox,
         GetRenderSetting<float>(TfToken("mirage:filterWidth"), 1.0f),
         GetRenderSetting<float>(TfToken("mirage:filterFalloff"), 2.0f));
+
+    // Mirage v1.3.0 additions.
+    _renderer->SetAccumulateAovs(GetRenderSetting<bool>(TfToken("mirage:accumulateAovs"), false));
+    _renderer->SetDenoise(
+        GetRenderSetting<bool>(TfToken("mirage:enableDenoise"), false),
+        GetRenderSetting<float>(TfToken("mirage:denoiseRadius"), 3.0f),
+        GetRenderSetting<float>(TfToken("mirage:denoiseFalloff"), 10.0f));
 }
 
 HdRprim *
@@ -292,6 +301,18 @@ HdMirageRenderDelegate::GetDefaultAovDescriptor(const TfToken &aovName) const
     {
         return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
     }
+    else if (aovName == HdMirageAovTokens::albedo || aovName == HdMirageAovTokens::position)
+    {
+        // Mirage v1.3.0: resolved base color (albedo) / world-space hit
+        // position (position, Mirage's "P" named AOV) - both 3-channel,
+        // first-hit snapshots, same descriptor shape as normal above.
+        return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
+    }
+    else if (aovName == HdMirageAovTokens::uv)
+    {
+        // Mirage v1.3.0 Tier B named AOV ("uv") - 2-channel surface UV.
+        return HdAovDescriptor(HdFormatFloat32Vec2, false, VtValue(GfVec2f(0.0f)));
+    }
 
     // instanceId/elementId are intentionally not advertised - Mirage::Scene
     // has no instancing or per-face-ID data model, so there is no real data
@@ -347,6 +368,26 @@ void HdMirageRenderDelegate::_Setup()
         {"Filter Width", TfToken("mirage:filterWidth"), VtValue(1.0f)});
     _settingDescriptors.push_back(
         {"Filter Falloff", TfToken("mirage:filterFalloff"), VtValue(2.0f)});
+
+    // Mirage v1.3.0: accumulate depth/normal/albedo AOVs as a running mean
+    // across samples (CPU backend only - see renderer.cpp's Render() for the
+    // GPU-backend one-time warning) instead of a first-hit-only snapshot.
+    // primId is always excluded from this, regardless of the setting - see
+    // renderer.cpp's wantAovsThisCall/primId-mask gating.
+    _settingDescriptors.push_back(
+        {"Accumulate AOVs", TfToken("mirage:accumulateAovs"), VtValue(false)});
+    // Mirage v1.3.0 NonLocalMeansFilter post-process denoise
+    // (mirage/filter/NLM.h), applied once on convergence - see renderer.cpp's
+    // Render(). Radius/falloff are NLM's own parameters, deliberately
+    // separate from the pixel-reconstruction Filter Width/Falloff above -
+    // different concept, different defaults (matching
+    // tools/scene_renderer/SceneRenderer.cpp's own --denoise defaults).
+    _settingDescriptors.push_back(
+        {"Enable Denoise", TfToken("mirage:enableDenoise"), VtValue(false)});
+    _settingDescriptors.push_back(
+        {"Denoise Radius", TfToken("mirage:denoiseRadius"), VtValue(3.0f)});
+    _settingDescriptors.push_back(
+        {"Denoise Falloff", TfToken("mirage:denoiseFalloff"), VtValue(10.0f)});
 }
 
 HdMirageRenderer *HdMirageRenderDelegate::GetRenderer() const

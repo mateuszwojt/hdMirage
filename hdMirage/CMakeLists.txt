@@ -16,15 +16,26 @@ endif()
 find_package(OpenMP)
 
 # Pinned to the Mirage version this delegate has actually been built/tested
-# against. v1.2.0 adds: punctual lights (Scene::lights, PunctualLight.h),
-# rect/disk area lights (Primitive::eRect/eDisk, PointInstancer::rectWidth/
-# rectHeight/diskRadius), Preetham sky IBL (Skylight::BakePreethamSky),
-# physical camera params (Camera::focalLength/sensorWidth/sensorHeight/
-# fStop/shutterSpeed/iso, EffectiveFov/EffectiveApertureDiameter/
-# ComputeExposureMultiplier), and texture mips + UDIM (Texture::mipCount/
-# mipData/udimGridWidth/udimGridHeight, LoadTextureFromFile's generateMips
-# arg, TextureSampling.h's UdimAtlasUV/mipLevel params). Bump deliberately.
-find_package(Mirage 1.2.0 CONFIG REQUIRED)
+# against. v1.3.0 adds: the albedo AOV (Renderer.h's AovType::kAovAlbedo,
+# AovBuffers::albedo - resolved base color at the primary hit), Tier B named
+# AOVs (Mirage::NamedAov/AovBuffers::named - "P" world-space hit position and
+# "uv" surface UV, CPU backend only), Options::accumulateAovs (CPU-backend-
+# only running-mean accumulation for AOV buffers instead of first-hit-only
+# snapshots), and a working NonLocalMeansFilter denoise pass
+# (mirage/filter/NLM.h) - Options::enableDenoise/nlmWidth/nlmFalloff existed
+# before but were dead code; hdMirage calls NonLocalMeansFilter directly as a
+# post-convergence step (see renderer.cpp's Render()) since Render() itself
+# still doesn't apply it. NOT adopted by this update: the multi-product
+# RenderSettings/RenderProduct pipeline (mirage/core/RenderSettings.h;
+# file-output/batch-shaped, and Hydra already owns AOV multiplexing at the
+# framework level via HdRenderPassAovBinding, so there is nothing this
+# delegate currently lacks that it addresses). Also note: Mirage v1.3.0
+# replaced Color.h's naive pow(c,2.2)/pow(c,1/2.2) sRGB approximation with a
+# proper piecewise IEC 61966-2-1 OETF/EOTF - a pure Mirage-side behavior
+# change with no matching hdMirage code (material.cpp only passes
+# TextureColorSpace enum values through), but existing renders' color output
+# will shift slightly as a result. Bump deliberately.
+find_package(Mirage 1.3.0 CONFIG REQUIRED)
 
 set(LIB_TARGET ${HYDRAMIRAGE_TARGET_PREFIX}hdMirage)
 add_library(
